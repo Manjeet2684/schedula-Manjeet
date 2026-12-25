@@ -1,0 +1,44 @@
+name: Schedula CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: schedula
+          POSTGRES_PASSWORD: ci-postgres-password
+          POSTGRES_DB: schedula_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U schedula -d schedula_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://schedula:ci-postgres-password@localhost:5432/schedula_test
+      SCHEDULA_TEST_DATABASE_URL: postgresql://schedula:ci-postgres-password@localhost:5432/schedula_test
+      DB_SSL: 'false'
+      JWT_SECRET: disposable-ci-secret-not-for-production-2d9f
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test -- --runInBand
+      - run: npm run test:e2e -- --runInBand
+      - run: npm run test:postgres
+      - run: docker compose config --quiet
+      - run: docker build --tag schedula-ci:local .

@@ -22,7 +22,11 @@ import { UsersModule } from './users/users.module';
         const databaseUrl = config.get<string>('DATABASE_URL');
         const ssl =
           config.get<string>('DB_SSL') === 'true'
-            ? { rejectUnauthorized: false }
+            ? {
+                rejectUnauthorized:
+                  config.get<string>('DB_SSL_REJECT_UNAUTHORIZED', 'true') !==
+                  'false',
+              }
             : undefined;
 
         const base = {

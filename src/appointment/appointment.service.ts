@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -190,7 +191,11 @@ export class AppointmentService {
   }
 
   private resolveWaveWindow(
-    windows: Array<{ startTime: string; endTime: string; isUnavailable?: boolean }>,
+    windows: Array<{
+      startTime: string;
+      endTime: string;
+      isUnavailable?: boolean;
+    }>,
   ): { startTime: string; endTime: string } | null {
     const usable = windows.filter((w) => !w.isUnavailable);
     if (!usable.length) {
@@ -663,6 +668,11 @@ export class AppointmentService {
       );
     }
 
+    if (config.schedulingType !== SchedulingType.WAVE) {
+      throw new ConflictException(
+        'Schedule mode changed; refresh availability',
+      );
+    }
     const maxCapacity = config.maxCapacity ?? 0;
     if (maxCapacity <= 0) {
       throw new BadRequestException(
@@ -689,8 +699,7 @@ export class AppointmentService {
       .getMany();
 
     const booked = dayAppointments.filter(
-      (a) =>
-        a.status === AppointmentStatus.BOOKED && a.id !== appointment.id,
+      (a) => a.status === AppointmentStatus.BOOKED && a.id !== appointment.id,
     );
 
     if (booked.length >= maxCapacity) {
@@ -700,6 +709,12 @@ export class AppointmentService {
         dto.date,
       );
       throw new SlotUnavailableException(suggested);
+    }
+
+    if (booked.some((a) => a.patientId === appointment.patientId)) {
+      throw new ConflictException(
+        'You already have a BOOKED WAVE appointment with this doctor on the target date',
+      );
     }
 
     const oldSlotId = appointment.slotId;

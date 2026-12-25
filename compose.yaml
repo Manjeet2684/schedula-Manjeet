@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${DB_USER:-schedula}
+      POSTGRES_PASSWORD: ${DB_PASS:-schedula_local}
+      POSTGRES_DB: ${DB_NAME:-schedula}
+    ports:
+      - '127.0.0.1:${DB_PORT:-5432}:5432'
+    volumes:
+      - schedula-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER:-schedula}
+      DB_PASS: ${DB_PASS:-schedula_local}
+      DB_NAME: ${DB_NAME:-schedula}
+      DB_SSL: 'false'
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env first}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      TZ: ${TZ:-UTC}
+      PORT: 3000
+    ports:
+      - '127.0.0.1:${PORT:-3000}:3000'
+volumes:
+  schedula-db:

@@ -87,15 +87,29 @@ export class SchedulingService {
       });
 
       if (!slot) {
-        slot = await this.slotRepo.save(
-          this.slotRepo.create({
+        // Concurrent readers/bookers may materialize the same generated slot.
+        // The database unique key arbitrates the insert; never overwrite isBooked.
+        await this.slotRepo
+          .createQueryBuilder()
+          .insert()
+          .into(Slot)
+          .values({
             doctorId,
             date,
             startTime: g.startTime,
             endTime: g.endTime,
             isBooked: false,
-          }),
-        );
+          })
+          .orIgnore()
+          .execute();
+        slot = await this.slotRepo.findOneOrFail({
+          where: {
+            doctorId,
+            date,
+            startTime: g.startTime,
+            endTime: g.endTime,
+          },
+        });
       }
 
       views.push({
@@ -268,10 +282,7 @@ export class SchedulingService {
     }
 
     const windows = await this.loadEffectiveWindows(doctor, date);
-    if (
-      !windows.length ||
-      windows.every((w) => w.isUnavailable)
-    ) {
+    if (!windows.length || windows.every((w) => w.isUnavailable)) {
       return [];
     }
 
@@ -504,6 +515,16 @@ export class SchedulingService {
         );
       }
 
+      // Read capacity from the locked row, not the pre-transaction snapshot.
+      // A configuration update may have committed while we waited for the lock.
+      if (lockedConfig.schedulingType !== SchedulingType.WAVE) {
+        throw new ConflictException(
+          'Schedule mode changed; refresh availability',
+        );
+      }
+      const lockedCapacity = lockedConfig.maxCapacity ?? 0;
+      this.validation.assertWaveConfig(lockedCapacity);
+
       const dayAppointments = await manager
         .createQueryBuilder(Appointment, 'a')
         .setLock('pessimistic_write')
@@ -516,7 +537,7 @@ export class SchedulingService {
       const booked = dayAppointments.filter(
         (a) => a.status === AppointmentStatus.BOOKED,
       );
-      if (booked.length >= maxCapacity) {
+      if (booked.length >= lockedCapacity) {
         throw new ConflictException('Wave window is fully booked');
       }
 

@@ -67,16 +67,10 @@ describe('AppointmentService', () => {
     findOne: jest.fn(),
     count: jest.fn(),
   };
-  const slotRepo = {
-    createQueryBuilder: jest.fn(),
-  };
   const doctorRepo = {
     findOne: jest.fn(),
   };
   const patientRepo = {
-    findOne: jest.fn(),
-  };
-  const configRepo = {
     findOne: jest.fn(),
   };
   const availabilityService = {
@@ -84,6 +78,7 @@ describe('AppointmentService', () => {
   };
 
   const manager = {
+    find: jest.fn(),
     createQueryBuilder: jest.fn(),
     save: jest.fn(),
     create: jest.fn(),
@@ -98,23 +93,22 @@ describe('AppointmentService', () => {
   };
 
   beforeEach(async () => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
+    dataSource.transaction.mockImplementation(async (cb) => cb(manager));
     patientRepo.findOne.mockResolvedValue(patient);
     doctorRepo.findOne.mockResolvedValue(doctor);
     manager.save.mockImplementation(async (entity) => entity);
-    manager.findOne.mockResolvedValue(doctor);
+    manager.find.mockResolvedValue([]);
+    availabilityService.getEffectiveForDate.mockResolvedValue([
+      { startTime: '09:00', endTime: '16:00' },
+    ]);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AppointmentService,
         { provide: getRepositoryToken(Appointment), useValue: appointmentRepo },
-        { provide: getRepositoryToken(Slot), useValue: slotRepo },
         { provide: getRepositoryToken(Doctor), useValue: doctorRepo },
         { provide: getRepositoryToken(Patient), useValue: patientRepo },
-        {
-          provide: getRepositoryToken(DoctorScheduleConfig),
-          useValue: configRepo,
-        },
         { provide: AvailabilityService, useValue: availabilityService },
         { provide: DataSource, useValue: dataSource },
       ],
@@ -126,10 +120,33 @@ describe('AppointmentService', () => {
   function mockLockSequence(
     results: Array<{ getOne?: unknown; getMany?: unknown[] }>,
   ) {
+    // Snapshot/doctor/config reads now precede row locking. The explicit
+    // configuration entries in WAVE cases are handled separately.
+    const configured = results.find(
+      (entry) =>
+        entry.getOne &&
+        typeof entry.getOne === 'object' &&
+        'schedulingType' in entry.getOne,
+    );
+    const locks = results.filter((entry) => entry !== configured);
+    manager.findOne.mockImplementation(async (entity) => {
+      if (entity === Doctor) return doctorRepo.findOne();
+      if (entity === Appointment) return locks[0]?.getOne ?? null;
+      if (entity === DoctorScheduleConfig)
+        return (
+          configured?.getOne ?? {
+            doctorId: doctor.id,
+            schedulingType: SchedulingType.STREAM,
+            slotDuration: 15,
+            bufferTime: 0,
+          }
+        );
+      return null;
+    });
     let call = 0;
     manager.createQueryBuilder.mockImplementation(() => {
       const idx = call++;
-      const entry = results[idx] ?? results[results.length - 1];
+      const entry = locks[idx] ?? locks[locks.length - 1];
       return {
         setLock: jest.fn().mockReturnThis(),
         where: jest.fn().mockReturnThis(),
@@ -197,6 +214,7 @@ describe('AppointmentService', () => {
   });
 
   it('rejects missing doctor', async () => {
+    mockLockSequence([{ getOne: null }]);
     doctorRepo.findOne.mockResolvedValue(null);
     await expect(
       service.book('user-pat', {
@@ -261,9 +279,9 @@ describe('AppointmentService', () => {
       },
     ]);
 
-    await expect(
-      service.cancel('user-pat', 'appt-1'),
-    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.cancel('user-pat', 'appt-1')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
   });
 
   it('rejects re-cancel', async () => {
@@ -279,9 +297,9 @@ describe('AppointmentService', () => {
       },
     ]);
 
-    await expect(
-      service.cancel('user-pat', 'appt-1'),
-    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.cancel('user-pat', 'appt-1')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
   });
 
   it('blocks cancel within 30-minute cutoff', async () => {
@@ -295,9 +313,9 @@ describe('AppointmentService', () => {
       },
     ]);
 
-    await expect(
-      service.cancel('user-pat', 'appt-1'),
-    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.cancel('user-pat', 'appt-1')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
   });
 
   describe('reschedule', () => {
@@ -546,12 +564,9 @@ describe('AppointmentService', () => {
       } as Slot;
 
       mockLockSequence([{ getOne: appt }, { getOne: bookedTarget }]);
-      slotRepo.createQueryBuilder.mockReturnValue({
-        where: jest.fn().mockReturnThis(),
-        andWhere: jest.fn().mockReturnThis(),
-        orderBy: jest.fn().mockReturnThis(),
-        getMany: jest.fn().mockResolvedValue([alt]),
-      });
+      manager.find.mockImplementation(async (entity) =>
+        entity === Slot ? [alt] : [],
+      );
 
       try {
         await service.reschedule('user-pat', 'appt-1', {
@@ -635,7 +650,7 @@ describe('AppointmentService', () => {
       }
     });
 
-    it('serializes concurrent STREAM race: second caller gets 409', async () => {
+    it('rejects a losing STREAM reschedule when the target is now booked', async () => {
       const apptA = baseAppt({ id: 'appt-a', patientId: patient.id });
       const apptB = baseAppt({
         id: 'appt-b',
@@ -681,20 +696,19 @@ describe('AppointmentService', () => {
         { getOne: apptB },
         { getOne: { ...freeThenBooked, isBooked: true } },
       ]);
-      slotRepo.createQueryBuilder.mockReturnValue({
-        where: jest.fn().mockReturnThis(),
-        andWhere: jest.fn().mockReturnThis(),
-        orderBy: jest.fn().mockReturnThis(),
-        getMany: jest.fn().mockResolvedValue([
-          {
-            id: 'slot-alt',
-            date: futureDate,
-            startTime: '15:30',
-            endTime: '15:45',
-            isBooked: false,
-          },
-        ]),
-      });
+      manager.find.mockImplementation(async (entity) =>
+        entity === Slot
+          ? [
+              {
+                id: 'slot-alt',
+                date: futureDate,
+                startTime: '15:30',
+                endTime: '15:45',
+                isBooked: false,
+              },
+            ]
+          : [],
+      );
 
       await expect(
         service.reschedule('user-pat', 'appt-b', {

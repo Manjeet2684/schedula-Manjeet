@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { join } from 'path';
+import { databaseTls } from './config/database-tls';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AppointmentModule } from './appointment/appointment.module';
@@ -19,11 +20,11 @@ import { UsersModule } from './users/users.module';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
-        const databaseUrl = config.get<string>('DATABASE_URL');
-        const ssl =
-          config.get<string>('DB_SSL') === 'true'
-            ? { rejectUnauthorized: false }
-            : undefined;
+        const { url: databaseUrl, ssl } = databaseTls(
+          config.get<string>('DATABASE_URL'),
+          config.get<string>('DB_SSL'),
+          config.get<string>('DB_SSL_REJECT_UNAUTHORIZED', 'true'),
+        );
 
         const base = {
           type: 'postgres' as const,

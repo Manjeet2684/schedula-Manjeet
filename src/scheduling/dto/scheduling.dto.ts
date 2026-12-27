@@ -67,6 +67,11 @@ export class BookAppointmentDto {
   })
   date!: string;
 
+  /** Optional mode hint lets clients reject a stale schedule before booking. */
+  @IsOptional()
+  @IsEnum(SchedulingType)
+  schedulingType?: SchedulingType;
+
   /** Required for STREAM; optional for WAVE (filled from availability window). */
   @IsOptional()
   @IsString()

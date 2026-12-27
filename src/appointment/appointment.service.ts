@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -11,8 +12,6 @@ import {
   AppointmentStatus,
 } from '../appointments/entities/appointment.entity';
 import { AvailabilityService } from '../availability/availability.service';
-import { CustomAvailability } from '../availability/entities/custom-availability.entity';
-import { RecurringAvailability } from '../availability/entities/recurring-availability.entity';
 import { Doctor } from '../doctor/doctor.entity';
 import { Patient } from '../patient/patient.entity';
 import {
@@ -20,6 +19,16 @@ import {
   SchedulingType,
 } from '../scheduling/entities/doctor-schedule-config.entity';
 import { Slot } from '../slots/slot.entity';
+import {
+  activeBookings,
+  assertCurrentStreamSlot,
+  loadWindows,
+  lockConfig,
+  lockDoctor,
+  overlaps,
+  resolveWaveWindow,
+  streamGrid,
+} from '../scheduling/schedule-state';
 import {
   CreateAppointmentDto,
   RescheduleAppointmentDto,
@@ -37,14 +46,10 @@ export class AppointmentService {
   constructor(
     @InjectRepository(Appointment)
     private readonly appointmentRepo: Repository<Appointment>,
-    @InjectRepository(Slot)
-    private readonly slotRepo: Repository<Slot>,
     @InjectRepository(Doctor)
     private readonly doctorRepo: Repository<Doctor>,
     @InjectRepository(Patient)
     private readonly patientRepo: Repository<Patient>,
-    @InjectRepository(DoctorScheduleConfig)
-    private readonly configRepo: Repository<DoctorScheduleConfig>,
     private readonly availabilityService: AvailabilityService,
     private readonly dataSource: DataSource,
   ) {}
@@ -189,53 +194,10 @@ export class AppointmentService {
     return doctor;
   }
 
-  private resolveWaveWindow(
-    windows: Array<{ startTime: string; endTime: string; isUnavailable?: boolean }>,
-  ): { startTime: string; endTime: string } | null {
-    const usable = windows.filter((w) => !w.isUnavailable);
-    if (!usable.length) {
-      return null;
-    }
-    const toMinutes = (t: string) => {
-      const [h, m] = this.normalizeTime(t).split(':').map(Number);
-      return h * 60 + m;
-    };
-    const minutesToTime = (total: number) => {
-      const h = Math.floor(total / 60);
-      const m = total % 60;
-      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-    };
-    let start = toMinutes(usable[0].startTime);
-    let end = toMinutes(usable[0].endTime);
-    for (const w of usable) {
-      start = Math.min(start, toMinutes(w.startTime));
-      end = Math.max(end, toMinutes(w.endTime));
-    }
-    return { startTime: minutesToTime(start), endTime: minutesToTime(end) };
-  }
-
-  private async loadWaveWindowForDoctor(
-    doctor: Doctor,
-    date: string,
-  ): Promise<{ startTime: string; endTime: string } | null> {
-    const rows = await this.availabilityService.getEffectiveForDate(
-      doctor.userId,
-      date,
-    );
-    const windows = (
-      rows as Array<CustomAvailability | RecurringAvailability>
-    ).map((row) => ({
-      startTime: this.fromDbTime(String(row.startTime)),
-      endTime: this.fromDbTime(String(row.endTime)),
-      isUnavailable:
-        'isUnavailable' in row ? Boolean(row.isUnavailable) : false,
-    }));
-    return this.resolveWaveWindow(windows);
-  }
-
   private async releaseStreamSlot(
     manager: EntityManager,
     slotId: string | null | undefined,
+    doctorId: string,
   ): Promise<void> {
     if (!slotId) {
       return;
@@ -243,7 +205,7 @@ export class AppointmentService {
     const slot = await manager
       .createQueryBuilder(Slot, 's')
       .setLock('pessimistic_write')
-      .where('s.id = :id', { id: slotId })
+      .where('s.id = :id AND s.doctorId = :doctorId', { id: slotId, doctorId })
       .getOne();
     if (slot) {
       slot.isBooked = false;
@@ -252,37 +214,46 @@ export class AppointmentService {
   }
 
   private async findNextStreamSuggestion(
-    doctorId: string,
+    manager: EntityManager,
+    doctor: Doctor,
+    config: DoctorScheduleConfig,
     afterDate: string,
-    afterStartTime: string,
+    afterStart: string,
+    excludeId: string,
   ): Promise<SuggestedSlotPayload | null> {
-    const afterStart = this.normalizeTime(afterStartTime);
     const now = Date.now();
-
     for (let offset = 0; offset <= SUGGESTION_LOOKAHEAD_DAYS; offset++) {
       const date = this.addDays(afterDate, offset);
-      const slots = await this.slotRepo
-        .createQueryBuilder('s')
-        .where('s.doctorId = :doctorId', { doctorId })
-        .andWhere('s.date = :date', { date })
-        .andWhere('s.isBooked = false')
-        .orderBy('s.startTime', 'ASC')
-        .getMany();
-
+      const windows = await loadWindows(
+        this.availabilityService,
+        manager,
+        doctor,
+        date,
+      );
+      const grid = streamGrid(windows, config);
+      const active = (await activeBookings(manager, doctor.id, date)).filter(
+        (a) => a.id !== excludeId,
+      );
+      // Only suggest persisted identities that are still on the current grid.
+      const slots = await manager.find(Slot, {
+        where: { doctorId: doctor.id, date, isBooked: false },
+        order: { startTime: 'ASC' },
+      });
       for (const slot of slots) {
-        const start = this.fromDbTime(String(slot.startTime));
-        const end = this.fromDbTime(String(slot.endTime));
-        if (offset === 0 && start <= afterStart) {
+        const startTime = this.fromDbTime(String(slot.startTime));
+        const endTime = this.fromDbTime(String(slot.endTime));
+        if (offset === 0 && startTime <= afterStart) continue;
+        if (this.toDateTime(date, startTime).getTime() <= now) continue;
+        if (
+          !grid.some((g) => g.startTime === startTime && g.endTime === endTime)
+        )
           continue;
-        }
-        if (this.toDateTime(date, start).getTime() <= now) {
-          continue;
-        }
+        if (active.some((a) => overlaps({ startTime, endTime }, a))) continue;
         return {
           slotId: slot.id,
           date,
-          startTime: start,
-          endTime: end,
+          startTime,
+          endTime,
           schedulingType: SchedulingType.STREAM,
         };
       }
@@ -291,34 +262,39 @@ export class AppointmentService {
   }
 
   private async findNextWaveSuggestion(
+    manager: EntityManager,
     doctor: Doctor,
     maxCapacity: number,
     fromDateExclusive: string,
+    patientId: string,
   ): Promise<SuggestedSlotPayload | null> {
     const now = Date.now();
     for (let offset = 1; offset <= SUGGESTION_LOOKAHEAD_DAYS; offset++) {
       const date = this.addDays(fromDateExclusive, offset);
-      const wave = await this.loadWaveWindowForDoctor(doctor, date);
-      if (!wave) {
+      const wave = resolveWaveWindow(
+        await loadWindows(this.availabilityService, manager, doctor, date),
+      );
+      if (!wave || this.toDateTime(date, wave.startTime).getTime() <= now)
         continue;
-      }
-      if (this.toDateTime(date, wave.startTime).getTime() <= now) {
+      const active = await activeBookings(manager, doctor.id, date);
+      if (
+        active.some(
+          (a) =>
+            a.appointmentType === SchedulingType.STREAM && overlaps(wave, a),
+        )
+      )
         continue;
-      }
-      const bookedCount = await this.appointmentRepo.count({
-        where: {
-          doctorId: doctor.id,
-          date,
-          status: AppointmentStatus.BOOKED,
-          appointmentType: SchedulingType.WAVE,
-        },
-      });
-      if (bookedCount < maxCapacity) {
+      const booked = active.filter(
+        (a) => a.appointmentType === SchedulingType.WAVE,
+      );
+      if (
+        booked.length < maxCapacity &&
+        !booked.some((a) => a.patientId === patientId)
+      ) {
         return {
           slotId: null,
           date,
-          startTime: wave.startTime,
-          endTime: wave.endTime,
+          ...wave,
           schedulingType: SchedulingType.WAVE,
         };
       }
@@ -326,29 +302,52 @@ export class AppointmentService {
     return null;
   }
 
+  /** The appointment's doctor never changes. Read the id without taking a
+   * row lock, then lock the doctor before acquiring any appointment/slot locks.
+   */
+  private async appointmentDoctor(
+    manager: EntityManager,
+    appointmentId: string,
+    patientId: string,
+  ): Promise<Doctor> {
+    const snapshot = await manager.findOne(Appointment, {
+      where: { id: appointmentId },
+    });
+    if (!snapshot) throw new NotFoundException('Appointment not found');
+    if (snapshot.patientId !== patientId)
+      throw new ForbiddenException('You can only manage your own appointments');
+    return lockDoctor(manager, snapshot.doctorId);
+  }
+
   /**
-   * Atomic STREAM booking: lock slot row, insert appointment, mark isBooked.
+   * Atomic STREAM booking: doctor -> config -> slot; revalidate live grid and overlaps.
    * Unique partial index on appointments.slot_id (BOOKED) is the hard DB guard.
    */
   async book(userId: string, dto: CreateAppointmentDto) {
     const patient = await this.requirePatient(userId);
-
-    const doctor = await this.doctorRepo.findOne({
-      where: { id: dto.doctorId },
-    });
-    if (!doctor) {
-      throw new NotFoundException('Doctor not found');
-    }
 
     const startTime = this.normalizeTime(dto.startTime);
     const endTime = this.normalizeTime(dto.endTime);
     this.assertNotPast(dto.date, startTime);
 
     return this.dataSource.transaction(async (manager) => {
+      const doctor = await lockDoctor(manager, dto.doctorId);
+      const config = await lockConfig(manager, doctor.id);
+      // Recheck the time after potentially waiting for a doctor lock.
+      this.assertNotPast(dto.date, startTime);
+      assertCurrentStreamSlot(
+        await loadWindows(this.availabilityService, manager, doctor, dto.date),
+        config,
+        { startTime, endTime },
+      );
+
       const slot = await manager
         .createQueryBuilder(Slot, 's')
         .setLock('pessimistic_write')
-        .where('s.id = :id', { id: dto.slotId })
+        .where('s.id = :id AND s.doctorId = :doctorId', {
+          id: dto.slotId,
+          doctorId: doctor.id,
+        })
         .getOne();
 
       if (!slot) {
@@ -372,6 +371,14 @@ export class AppointmentService {
 
       if (slot.isBooked) {
         throw new BadRequestException('Slot already booked');
+      }
+
+      if (
+        (await activeBookings(manager, doctor.id, dto.date)).some((a) =>
+          overlaps({ startTime, endTime }, a),
+        )
+      ) {
+        throw new ConflictException('Slot overlaps an active appointment');
       }
 
       slot.isBooked = true;
@@ -423,7 +430,9 @@ export class AppointmentService {
     const patient = await this.requirePatient(userId);
 
     return this.dataSource.transaction(async (manager) => {
-      // Lock appointment only — Postgres forbids FOR UPDATE with nullable outer joins.
+      await this.appointmentDoctor(manager, appointmentId, patient.id);
+
+      // After the doctor lock, lock the appointment without nullable outer joins.
       const appointment = await manager
         .createQueryBuilder(Appointment, 'a')
         .setLock('pessimistic_write')
@@ -453,7 +462,11 @@ export class AppointmentService {
       await manager.save(appointment);
 
       if (appointment.slotId) {
-        await this.releaseStreamSlot(manager, appointment.slotId);
+        await this.releaseStreamSlot(
+          manager,
+          appointment.slotId,
+          appointment.doctorId,
+        );
       }
 
       return this.toResponse(
@@ -482,6 +495,13 @@ export class AppointmentService {
     const patient = await this.requirePatient(userId);
 
     return this.dataSource.transaction(async (manager) => {
+      const doctor = await this.appointmentDoctor(
+        manager,
+        appointmentId,
+        patient.id,
+      );
+      const config = await lockConfig(manager, doctor.id);
+
       const appointment = await manager
         .createQueryBuilder(Appointment, 'a')
         .setLock('pessimistic_write')
@@ -512,18 +532,12 @@ export class AppointmentService {
         'reschedule',
       );
 
-      const doctor = await manager.findOne(Doctor, {
-        where: { id: appointment.doctorId },
-      });
-      if (!doctor) {
-        throw new NotFoundException('Doctor not found');
-      }
-
       if (dto.schedulingType === SchedulingType.STREAM) {
         return this.rescheduleToStream(
           manager,
           appointment,
           doctor,
+          config,
           dto,
           currentDate,
           currentStart,
@@ -534,6 +548,7 @@ export class AppointmentService {
         manager,
         appointment,
         doctor,
+        config,
         dto,
         currentDate,
       );
@@ -544,6 +559,7 @@ export class AppointmentService {
     manager: EntityManager,
     appointment: Appointment,
     doctor: Doctor,
+    config: DoctorScheduleConfig,
     dto: RescheduleAppointmentDto,
     currentDate: string,
     currentStart: string,
@@ -571,10 +587,19 @@ export class AppointmentService {
       );
     }
 
+    assertCurrentStreamSlot(
+      await loadWindows(this.availabilityService, manager, doctor, dto.date),
+      config,
+      { startTime, endTime },
+    );
+
     const target = await manager
       .createQueryBuilder(Slot, 's')
       .setLock('pessimistic_write')
-      .where('s.id = :id', { id: dto.slotId })
+      .where('s.id = :id AND s.doctorId = :doctorId', {
+        id: dto.slotId,
+        doctorId: doctor.id,
+      })
       .getOne();
 
     if (!target) {
@@ -601,11 +626,17 @@ export class AppointmentService {
       );
     }
 
-    if (target.isBooked) {
+    const occupied = (await activeBookings(manager, doctor.id, dto.date)).some(
+      (a) => a.id !== appointment.id && overlaps({ startTime, endTime }, a),
+    );
+    if (target.isBooked || occupied) {
       const suggested = await this.findNextStreamSuggestion(
-        doctor.id,
+        manager,
+        doctor,
+        config,
         dto.date,
         startTime,
+        appointment.id,
       );
       throw new SlotUnavailableException(suggested);
     }
@@ -613,7 +644,7 @@ export class AppointmentService {
     const oldSlotId = appointment.slotId;
     // Avoid unique conflicts if DB has a partial unique index: release then reserve.
     if (oldSlotId && oldSlotId !== target.id) {
-      await this.releaseStreamSlot(manager, oldSlotId);
+      await this.releaseStreamSlot(manager, oldSlotId, doctor.id);
     }
 
     target.isBooked = true;
@@ -639,6 +670,7 @@ export class AppointmentService {
     manager: EntityManager,
     appointment: Appointment,
     doctor: Doctor,
+    config: DoctorScheduleConfig,
     dto: RescheduleAppointmentDto,
     currentDate: string,
   ) {
@@ -651,18 +683,11 @@ export class AppointmentService {
       );
     }
 
-    const config = await manager
-      .createQueryBuilder(DoctorScheduleConfig, 'c')
-      .setLock('pessimistic_write')
-      .where('c.doctorId = :doctorId', { doctorId: doctor.id })
-      .getOne();
-
-    if (!config) {
-      throw new NotFoundException(
-        `Doctor ${doctor.id} has no schedule configuration`,
+    if (config.schedulingType !== SchedulingType.WAVE) {
+      throw new ConflictException(
+        'Schedule mode changed; refresh availability',
       );
     }
-
     const maxCapacity = config.maxCapacity ?? 0;
     if (maxCapacity <= 0) {
       throw new BadRequestException(
@@ -670,7 +695,9 @@ export class AppointmentService {
       );
     }
 
-    const wave = await this.loadWaveWindowForDoctor(doctor, dto.date);
+    const wave = resolveWaveWindow(
+      await loadWindows(this.availabilityService, manager, doctor, dto.date),
+    );
     if (!wave) {
       throw new NotFoundException(
         `Wave window not found for doctor on ${dto.date}`,
@@ -678,6 +705,17 @@ export class AppointmentService {
     }
 
     this.assertNotPast(dto.date, wave.startTime);
+
+    if (
+      (await activeBookings(manager, doctor.id, dto.date)).some(
+        (a) =>
+          a.id !== appointment.id &&
+          a.appointmentType === SchedulingType.STREAM &&
+          overlaps(wave, a),
+      )
+    ) {
+      throw new ConflictException('Wave overlaps an active STREAM appointment');
+    }
 
     const dayAppointments = await manager
       .createQueryBuilder(Appointment, 'a')
@@ -689,21 +727,28 @@ export class AppointmentService {
       .getMany();
 
     const booked = dayAppointments.filter(
-      (a) =>
-        a.status === AppointmentStatus.BOOKED && a.id !== appointment.id,
+      (a) => a.status === AppointmentStatus.BOOKED && a.id !== appointment.id,
     );
 
     if (booked.length >= maxCapacity) {
       const suggested = await this.findNextWaveSuggestion(
+        manager,
         doctor,
         maxCapacity,
         dto.date,
+        appointment.patientId,
       );
       throw new SlotUnavailableException(suggested);
     }
 
+    if (booked.some((a) => a.patientId === appointment.patientId)) {
+      throw new ConflictException(
+        'You already have a BOOKED WAVE appointment with this doctor on the target date',
+      );
+    }
+
     const oldSlotId = appointment.slotId;
-    await this.releaseStreamSlot(manager, oldSlotId);
+    await this.releaseStreamSlot(manager, oldSlotId, doctor.id);
 
     const maxToken = dayAppointments.reduce(
       (max, a) => Math.max(max, a.tokenNumber ?? 0),

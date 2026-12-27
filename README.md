@@ -1,35 +1,31 @@
 # Schedula — Doctor & Patient Appointment Scheduling API
 
-A NestJS backend for clinic availability and appointment booking, developed during the PearlThoughts backend internship. It combines JWT role-based access with PostgreSQL-backed scheduling, where booking correctness matters more than simply exposing CRUD routes.
+**A NestJS and PostgreSQL backend for booking appointments without losing scheduling consistency.** Built during the PearlThoughts backend internship, Schedula supports recurring availability, date-specific overrides, two booking strategies and a complete appointment lifecycle.
 
-**TypeScript · NestJS · PostgreSQL · TypeORM · JWT · Jest**
+[![Main branch CI](https://github.com/Manjeet2684/schedula-Manjeet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Manjeet2684/schedula-Manjeet/actions/workflows/ci.yml)
 
-[Architecture](#architecture) · [Run locally](#quick-start) · [API](#api-overview) · [Verification](#verification) · [Limits](#scope--limitations)
+`TypeScript` · `NestJS` · `PostgreSQL` · `TypeORM` · `JWT` · `Jest` · `Docker`
 
-## What it does
+[Quick start](#quick-start) · [Architecture](#architecture) · [Database design](#database-design) · [API reference](#api-reference) · [Testing](#testing-and-verification)
 
-| Feature | Implementation |
-| --- | --- |
-| Authentication | Bcrypt password hashes, signed JWTs, doctor/patient role guards |
-| Doctor & patient onboarding | Role-specific profile creation, reading and updates |
-| Availability | Weekly recurring windows plus date-specific overrides (including closures) |
-| STREAM | Fixed-duration slots with optional buffers, materialized as unique database rows |
-| WAVE | Capacity-based daily window and sequential queue tokens |
-| Appointment lifecycle | Book, list, cancel or reschedule; patient ownership checks and a 30-minute cutoff |
-| Recovery from conflicts | Reschedule suggestions for a later open STREAM slot or WAVE date |
+## What Schedula does
 
-### Engineering focus: competing booking requests
+- **Doctor:** create a profile, define weekly availability, override dates or close availability, configure a booking strategy, and view appointments.
+- **Patient:** create a profile, browse a doctor's open slots, book, cancel and reschedule appointments.
+- **Backend:** authenticate users with JWTs and role guards, validate current availability inside PostgreSQL transactions, and enforce patient ownership and booking constraints.
 
-Schedula uses PostgreSQL rather than an in-memory availability flag as the booking source of truth.
+### Two scheduling strategies
 
-- **One lock order:** every scheduling mutation (availability/configuration edits, slot generation, booking, cancellation and rescheduling) first locks the same doctor row. Operations then use the transaction's manager for current config, availability and booking reads. This serializes conflicting work for a doctor without locking unrelated doctors.
-- **STREAM:** both booking APIs and reschedules validate the requested interval against the current slot grid, including closures and configuration changes. Existing active appointments block overlapping intervals even if a new grid has different slot IDs. A unique slot key and an active-appointment partial unique index provide additional database guards.
-- **WAVE:** configuration and capacity are read after locking; date-level capacity, duplicate patient booking and sequential token allocation are checked inside the same transaction. Existing STREAM appointments prevent conflicting WAVE bookings.
-- **Cancel/reschedule:** cancellation releases a linked STREAM slot. Reschedule suggestions are checked against current availability and occupancy; suggestions do not reserve inventory.
+![STREAM: four fixed slots with one booked; WAVE: a shared window with three queue tokens and one available place. Illustrative example.](docs/assets/scheduling-modes.png)
 
-**Schedule-edit policy:** existing confirmed appointments are preserved (not silently moved/cancelled). New bookings must match the latest configuration and cannot overlap preserved appointments from another grid or mode. Lowering WAVE capacity below the existing count stops new bookings until capacity is available. The slot listing marks overlapping intervals unavailable even when the newly materialized row itself has no booking. Clients of the time-based booking route can send an optional `schedulingType` hint to reject stale mode changes; supplied WAVE times must match the current wave window.
+| | STREAM | WAVE |
+| --- | --- | --- |
+| Booking unit | Exact start/end interval | Daily capacity window |
+| Configuration | Slot duration and optional buffer | Maximum patient capacity |
+| Stored booking | Linked to a persisted slot | Sequential token, no slot ID |
+| Conflict control | Slot uniqueness and active overlaps | Capacity, duplicate-patient checks and unique tokens |
 
-These mechanisms address the tested lock interleavings and stale-slot scenarios; they are not a proof against every database or operational failure.
+*The diagram uses illustrative data, not a deployed frontend or real patient records.*
 
 ## Architecture
 
@@ -50,125 +46,144 @@ flowchart LR
   Booking -->|Transactions / row locks| DB
 ```
 
-```mermaid
-sequenceDiagram
-  participant P as Patient request
-  participant A as Appointment service
-  participant D as PostgreSQL
-  P->>A: Book persisted STREAM slot
-  A->>D: BEGIN; SELECT slot FOR UPDATE
-  alt Slot free and request matches
-    A->>D: Mark booked + insert appointment
-    A->>D: COMMIT
-    A-->>P: 201 Created
-  else Already booked / invalid request
-    A->>D: ROLLBACK
-    A-->>P: 400 or 409
-  end
-```
+The controllers expose the REST API, guards authenticate and authorize requests, and the services enforce availability and appointment rules. TypeORM persists data in PostgreSQL through versioned migrations.
 
-[Database ER diagram](docs/ER_DIAGRAM.md) · [Original scheduling flow](docs/SCHEDULING_FLOWCHART.md) · [Appointment flow](docs/APPOINTMENT_FLOW.md)
+## Database design
+
+[![Implemented ER diagram of all eight domain tables, showing users, doctors, patients, availability, schedule configuration, slots and appointments with their primary and foreign keys.](docs/assets/implemented-erd.png)](docs/assets/implemented-erd.png)
+
+*Click to enlarge. This ER diagram reflects the current TypeORM entities and PostgreSQL migrations, not the initial conceptual design. Selected columns are shown.*
+
+- **Identity:** one user may have a doctor or patient profile according to their role; profile foreign keys are unique.
+- **Availability:** each doctor can define multiple weekly windows and date-specific overrides, plus one optional scheduling configuration.
+- **Booking:** appointments belong to a doctor and patient. STREAM appointments link to slots; WAVE appointments use a token instead.
+- **Integrity:** unique doctor/date/interval slots, one active appointment per non-null slot, and unique WAVE tokens per doctor/date. Cancelled appointment history can retain a slot reference.
+
+[Schema relationships and constraints](docs/IMPLEMENTED_ER_DIAGRAM.md) · [TypeORM migrations](src/migrations)
+
+## Booking correctness
+
+### How a STREAM booking works
+
+![Booking sequence: patient requests a slot, service locks the doctor row, reads current configuration and availability, locks the slot, checks active bookings, and either commits with HTTP 201 or rolls back on rejection.](docs/assets/stream-booking.png)
+
+This describes the persisted-slot route, `POST /appointment`. The current configuration and slot state are read within the same transaction; the service commits only after all checks pass.
+
+| Scenario | How the backend handles it |
+| --- | --- |
+| Two patients request the same slot | Doctor-first transaction locking; slot row locking; one active appointment per slot |
+| Doctor closes availability after a slot is listed | Re-read current configuration and availability inside the transaction; reject stale requests |
+| Duration or scheduling mode changes | Preserve existing booked appointments and reject new conflicting intervals |
+| WAVE capacity is reached | Read the current capacity under a lock, check active count and allocate a unique token |
+| Patient cancels or reschedules | Enforce ownership and 30-minute cutoff, release or change a linked slot atomically |
+| Reschedule conflict | Suggest a later candidate when available; suggestions do not reserve inventory |
+
+Every scheduling mutation acquires the same doctor row first. This avoids the tested booking/reschedule lock-order deadlock while allowing different doctors to be processed independently. It does trade same-doctor concurrency for correctness. Direct database writes outside the locking protocol and untested interleavings are not covered by this guarantee.
 
 ## Quick start
 
-### Option A — API and PostgreSQL in Docker Compose
+**Option A — Docker Compose (recommended for a local demo)**
 
-Prerequisites: Docker with Compose, Git and a way to generate a random signing secret.
+Prerequisites: Git, Docker with Compose, and Node.js (or another secure random generator).
 
 ```bash
 git clone https://github.com/Manjeet2684/schedula-Manjeet.git
 cd schedula-Manjeet
 cp .env.example .env
-# Generate a unique JWT secret, then paste it into JWT_SECRET in .env:
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Paste the generated value into `JWT_SECRET` in `.env`, then start the stack:
+
+```bash
 docker compose up --build
-```
-
-On PowerShell, replace `cp .env.example .env` with `Copy-Item .env.example .env`. If Node.js is not installed locally, generate the secret with another secure random generator.
-
-The API listens on `http://localhost:3000` by default; the database is bound to the local loopback interface. TypeORM applies the committed migrations on startup (`synchronize: false`).
-
-```bash
 curl http://localhost:3000/
-# Hello World! (the retained basic smoke endpoint)
 ```
 
-Stop the stack without deleting its database: `docker compose down`. Do not use `-v` unless you intend to erase the local demo volume.
+Expected default smoke response: `Hello World!`
 
-### Option B — Run the API locally
+On Windows PowerShell, use `Copy-Item .env.example .env` and `curl.exe http://localhost:3000/`. The Compose database and API ports bind to loopback. Migrations run on application startup; `synchronize: false` is retained.
 
-Prerequisites: Node.js 24, npm, PostgreSQL 16 (or Docker Compose running only the DB).
+Stop with `docker compose down`. Avoid `-v` unless you intend to delete the demo database.
 
-1. Create `.env` from [`.env.example`](.env.example), fill `JWT_SECRET`, and set a valid local PostgreSQL connection. Generate a unique signing secret as shown above.
-2. Start PostgreSQL locally or run `docker compose up -d db`.
-3. Install locked dependencies and start the API:
+<details>
+<summary><strong>Option B — Run the API directly with Node.js</strong></summary>
+
+Use Node.js 24, npm and PostgreSQL 16. Create `.env` from [`.env.example`](.env.example), set a new `JWT_SECRET` and point to a local PostgreSQL database. If Docker is available, start only the database:
 
 ```bash
+docker compose up -d db
 npm ci
 npm run start:dev
 ```
 
-### Environment
+Run the [local API walkthrough](docs/API_WALKTHROUGH.md) against a disposable instance to register a synthetic doctor and patient, configure availability, book and cancel an appointment.
 
-| Name | Purpose |
+</details>
+
+<details>
+<summary><strong>Environment and deployment configuration</strong></summary>
+
+| Variable | Purpose |
 | --- | --- |
-| `DATABASE_URL` | Optional connection URI, takes precedence over individual DB fields |
-| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME` | Individual database settings |
-| `DB_SSL` | Enable/disable TLS explicitly; when unset, a TLS-enabled provider URL is honored |
-| `DB_SSL_REJECT_UNAUTHORIZED` | TLS certificate verification defaults to true; set false only for explicitly controlled development environments |
-| `JWT_SECRET` | Required secret; use a unique high-entropy value |
-| `CORS_ORIGINS` | Comma-separated trusted frontend origins. Production disables cross-origin access when empty |
-| `PORT`, `TZ` | API port and process time zone (Compose defaults to UTC) |
+| `DATABASE_URL` | Optional PostgreSQL URI; takes precedence over individual DB fields |
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME` | Local database configuration |
+| `DB_SSL`, `DB_SSL_REJECT_UNAUTHORIZED` | TLS configuration; certificate verification defaults to true |
+| `JWT_SECRET` | Required unique, high-entropy signing secret |
+| `CORS_ORIGINS` | Comma-separated trusted browser origins; production disables cross-origin access when empty |
+| `PORT`, `TZ` | API port and process timezone (Compose defaults to UTC) |
 
-The example database credentials are local-demo values. Never commit real database credentials, signing keys, or patient information. Database TLS verification defaults to strict certificate and hostname checking. Provider `sslmode=require` URLs are normalized to `verify-full`; conflicting URL and `DB_SSL` values fail clearly rather than silently disabling TLS. Use a trusted CA (for example the provider's `sslrootcert` or `NODE_EXTRA_CA_CERTS`) and explicitly configure the browser origin allowlist before deploying. Existing hosted credentials and configuration have not been tested against the live deployment. Date/time behavior uses the server's local timezone, so choose `TZ` explicitly in deployments.
+Never commit real credentials or patient information. TLS provider URLs with `sslmode=require` are normalized to `verify-full`; conflicting URL and `DB_SSL` flags fail clearly. Provide the trusted CA (for example via the provider's `sslrootcert` or `NODE_EXTRA_CA_CERTS`) and configure the frontend origin allowlist before deployment. The actual hosted configuration has not been verified. Choose an explicit server timezone.
 
-## API overview
+</details>
 
-All paths are relative to the API base URL. Protected endpoints require `Authorization: Bearer <token>`.
+## API reference
 
-| Method & path | Access | Purpose |
+Protected routes require `Authorization: Bearer <token>`. Base URL: `http://localhost:3000` for the default local setup.
+
+| Area | Method and path | Access |
 | --- | --- | --- |
-| POST `/auth/signup`, `/auth/login` | Public | Register or authenticate |
-| POST/GET/PATCH `/doctor/profile` | Doctor | Manage own profile |
-| POST/GET/PATCH `/patient/profile` | Patient | Manage own profile |
-| POST/GET `/doctor/availability` | Doctor | Create/list recurring windows |
-| PATCH/DELETE `/doctor/availability/:id` | Doctor | Update/remove recurring window |
-| POST `/doctor/availability/override` | Doctor | Set one date's availability |
-| GET `/doctor/availability/date?date=YYYY-MM-DD` | Doctor | Effective windows |
-| POST/GET `/doctor/schedule-config` | Doctor | Configure STREAM or WAVE |
-| GET `/patient/appointments/slots?doctorId=UUID&date=YYYY-MM-DD` | Public | Discover slots/window |
-| POST `/patient/appointments/book` | Patient | Book a STREAM time or WAVE token |
-| POST `/appointment` | Patient | Book a persisted STREAM slot by ID |
-| GET `/appointment/my` | Patient | Own appointments |
-| PATCH `/appointment/:id/cancel` | Patient | Cancel an owned appointment |
-| PATCH `/appointment/:id/reschedule` | Patient | Reschedule an owned appointment |
-| GET `/doctor/appointments` | Doctor | Own clinic bookings |
+| Authentication | POST `/auth/signup`, `/auth/login` | Public |
+| Doctor profile | POST, GET, PATCH `/doctor/profile` | Doctor |
+| Patient profile | POST, GET, PATCH `/patient/profile` | Patient |
+| Weekly availability | POST, GET `/doctor/availability` | Doctor |
+| Manage window | PATCH, DELETE `/doctor/availability/:id` | Doctor |
+| Date override | POST `/doctor/availability/override` | Doctor |
+| Effective windows | GET `/doctor/availability/date?date=YYYY-MM-DD` | Doctor |
+| Schedule configuration | POST, GET `/doctor/schedule-config` | Doctor |
+| Browse | GET `/patient/appointments/slots?doctorId=UUID&date=YYYY-MM-DD` | Public |
+| Book STREAM or WAVE | POST `/patient/appointments/book` | Patient |
+| Book persisted slot | POST `/appointment` | Patient |
+| My appointments | GET `/appointment/my` | Patient |
+| Cancellation | PATCH `/appointment/:id/cancel` | Patient |
+| Rescheduling | PATCH `/appointment/:id/reschedule` | Patient |
+| Clinic appointments | GET `/doctor/appointments` | Doctor |
 
-Start with the [API walkthrough](docs/API_WALKTHROUGH.md) for a sequence of signup, profile, availability, booking and cancellation requests. Existing [Postman examples](docs/appointment-apis.postman_collection.json) and [rescheduling examples](Rescheduling.postman_collection.json) are also available; update their dates before running.
+[Runnable API walkthrough](docs/API_WALKTHROUGH.md) · [Appointment Postman collection](docs/appointment-apis.postman_collection.json) · [Rescheduling examples](Rescheduling.postman_collection.json). Update example dates before running.
 
-## Verification
+## Testing and verification
+
+The last verified application merge passed **50 Jest tests** and a real Docker Compose API/database smoke test.
+
+| Suite | Recorded result | Focus |
+| --- | ---: | --- |
+| Unit | 30 passed | Lifecycle rules, ownership, cutoff, suggestions, TLS |
+| E2E | 9 passed | HTTP smoke, routing and test database URL safety |
+| PostgreSQL integration | 11 passed | Booking contention, stale slot rejection, WAVE capacity, configuration changes and lock interleavings |
+
+[Successful main-branch CI run](https://github.com/Manjeet2684/schedula-Manjeet/actions/runs/52163505270) · [Verification guide](docs/VERIFICATION.md)
 
 ```bash
 npm run build
 npm test -- --runInBand
-# Both database-dependent suites require explicit SCHEDULA_TEST_DATABASE_URL
-# pointing to a dedicated local *_test database:
+# First configure a disposable local *_test database as described in the guide.
 npm run test:e2e -- --runInBand
 npm run test:postgres
 ```
 
-The PostgreSQL suite provisions uniquely identified synthetic accounts, uses the actual HTTP routes and real migrations, and cleans up only those accounts. Both database-dependent suites fail closed unless an explicit loopback PostgreSQL URL names a dedicated `*_test` database, without query strings or fragments. They never fall back to application credentials.
+The database-dependent suites require an explicit loopback `SCHEDULA_TEST_DATABASE_URL` naming a dedicated `*_test` database; they reject query strings and fragments and never fall back to application credentials. Use the verification guide for the complete setup. The CI workflow also starts a disposable Compose stack, tests actual HTTP requests and cleans up its own containers and volume.
 
-| Coverage | Evidence |
-| --- | --- |
-| Unit tests | Appointment lifecycle, role ownership, cutoff, suggestions and TLS configuration policy |
-| E2E tests | Application smoke endpoint, lightweight reschedule routing and fail-closed database URL guard |
-| Real PostgreSQL integration | Parallel first-time slot materialization, cross-route double booking, cancellation/rebooking, WAVE capacity and token allocation, concurrent configuration update, duplicate WAVE reschedule, stale slot after closure, overlapping bookings after grid/mode change, lock-wait availability change, removed recurring window and the reproduced WAVE deadlock interleaving |
-| CI | [GitHub Actions workflow](.github/workflows/ci.yml) runs build, unit, e2e and PostgreSQL suites, then starts and tests an isolated Docker Compose stack |
-
-**Recorded follow-up verification:** 30 unit + 9 e2e + 11 PostgreSQL tests passed (50 total), plus the local PostgreSQL TLS handshake and compiled-server HTTP smoke checks. For reproducible verification commands and test scenarios see [the verification guide](docs/VERIFICATION.md). The mock suite is useful for business logic but is not counted as proof of database locking.
-
-## Repository map
+## Project structure
 
 ```text
 src/
@@ -180,17 +195,20 @@ src/
   appointments/     Persisted appointment entity
   slots/            Persisted STREAM slot entity
   migrations/       Versioned PostgreSQL schema
-test/               HTTP/e2e + real PostgreSQL integration
-docs/               Architecture and API walkthroughs
+test/               HTTP/e2e and PostgreSQL integration
+docs/               Diagrams, API walkthrough and verification
 ```
 
-## Scope & limitations
+## Scope and limitations
 
-- This is an internship backend, not a production healthcare product. It does not include a patient-facing frontend, verified clinical identities, notifications, payments, compliance certification, or deployed availability guarantees.
-- Signups allow self-selection of the doctor role for demonstration purposes. A real service would require clinician verification, least-privilege provisioning, rate limits, audit logging and operational controls.
-- The schedule-edit policy preserves existing reservations. Slots no longer on the current grid are retained as historical identities rather than deleted; stale IDs cannot be used for new bookings. The per-doctor lock intentionally trades some same-doctor throughput for correctness. Direct database writes that bypass the API locking protocol are outside the guarantee.
-- The reproduced WAVE deadlock and schedule-edit races have regression coverage, not an exhaustive proof of every interleaving. There is no generic automatic deadlock retry or production load test.
-- WAVE represents a daily capacity window, not discrete appointments in every separate availability interval. Dates and times have no per-user timezone conversion.
-- No production performance or uptime measurements are claimed.
+This is an internship backend and portfolio demonstration, not a production healthcare system.
 
-Built as part of the PearlThoughts backend internship. The original day-by-day design notes remain in `docs/` for context.
+- No patient-facing UI, notifications, payments, verified clinician onboarding, compliance certification or production performance/uptime claims.
+- Public role selection is for demo use; a deployed clinical system needs clinician verification, rate limits, audit logging and operational controls.
+- Existing bookings remain after schedule changes. Historical slot identities are retained, but obsolete slots cannot be booked. Lowering WAVE capacity below active bookings prevents further booking until space is available.
+- WAVE is a daily capacity window, not an exact appointment in each separate availability interval. Server-local dates and times have no per-user timezone conversion.
+- The regression tests demonstrate the reproduced cases, not every interleaving; there is no generic deadlock retry or production load test.
+
+### Original design history
+
+The original internship documentation is retained separately: [Day 1 conceptual ERD](docs/ER_DIAGRAM.md), [original ERD draft](ERD.md), [scheduling flow](docs/SCHEDULING_FLOWCHART.md) and [appointment flow](docs/APPOINTMENT_FLOW.md). Some early proposed entities were never implemented; refer to the current [database design](#database-design) above for the actual schema.

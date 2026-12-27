@@ -5,14 +5,12 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import {
   Appointment,
   AppointmentStatus,
 } from '../appointments/entities/appointment.entity';
 import { AvailabilityService } from '../availability/availability.service';
-import { CustomAvailability } from '../availability/entities/custom-availability.entity';
-import { RecurringAvailability } from '../availability/entities/recurring-availability.entity';
 import { Doctor } from '../doctor/doctor.entity';
 import { Patient } from '../patient/patient.entity';
 import { Slot } from '../slots/slot.entity';
@@ -25,12 +23,18 @@ import {
   SchedulingType,
 } from './entities/doctor-schedule-config.entity';
 import { SchedulingValidationService } from './scheduling-validation.service';
-
-type AvailabilityWindow = {
-  startTime: string;
-  endTime: string;
-  isUnavailable?: boolean;
-};
+import {
+  activeBookings,
+  assertCurrentStreamSlot,
+  loadWindows,
+  lockConfig,
+  lockDoctor,
+  overlaps,
+  resolveWaveWindow,
+  streamGrid,
+  TimeRange,
+  Window,
+} from './schedule-state';
 
 export type StreamSlotView = {
   id: string;
@@ -38,7 +42,6 @@ export type StreamSlotView = {
   endTime: string;
   isBooked: boolean;
 };
-
 export type WaveSlotView = {
   startTime: string;
   endTime: string;
@@ -52,171 +55,53 @@ export class SchedulingService {
   constructor(
     @InjectRepository(DoctorScheduleConfig)
     private readonly configRepo: Repository<DoctorScheduleConfig>,
-    @InjectRepository(Appointment)
-    private readonly appointmentRepo: Repository<Appointment>,
-    @InjectRepository(Doctor)
-    private readonly doctorRepo: Repository<Doctor>,
+    @InjectRepository(Doctor) private readonly doctorRepo: Repository<Doctor>,
     @InjectRepository(Patient)
     private readonly patientRepo: Repository<Patient>,
-    @InjectRepository(Slot)
-    private readonly slotRepo: Repository<Slot>,
     private readonly availabilityService: AvailabilityService,
     private readonly validation: SchedulingValidationService,
     private readonly dataSource: DataSource,
   ) {}
 
-  /**
-   * Upsert persisted Slot rows for generated STREAM windows.
-   * Preserves isBooked so Day 6 cancel/book stay consistent after redeploy.
-   */
-  private async materializeStreamSlots(
+  /** Persist the identity of a generated slot without overwriting its booking flag. */
+  private async materializeStreamSlot(
+    manager: EntityManager,
     doctorId: string,
     date: string,
-    generated: Array<{ startTime: string; endTime: string }>,
-  ): Promise<StreamSlotView[]> {
-    const views: StreamSlotView[] = [];
-
-    for (const g of generated) {
-      let slot = await this.slotRepo.findOne({
-        where: {
-          doctorId,
-          date,
-          startTime: g.startTime,
-          endTime: g.endTime,
-        },
-      });
-
-      if (!slot) {
-        // Concurrent readers/bookers may materialize the same generated slot.
-        // The database unique key arbitrates the insert; never overwrite isBooked.
-        await this.slotRepo
-          .createQueryBuilder()
-          .insert()
-          .into(Slot)
-          .values({
-            doctorId,
-            date,
-            startTime: g.startTime,
-            endTime: g.endTime,
-            isBooked: false,
-          })
-          .orIgnore()
-          .execute();
-        slot = await this.slotRepo.findOneOrFail({
-          where: {
-            doctorId,
-            date,
-            startTime: g.startTime,
-            endTime: g.endTime,
-          },
-        });
-      }
-
-      views.push({
-        id: slot.id,
-        startTime: this.validation.fromDbTime(String(slot.startTime)),
-        endTime: this.validation.fromDbTime(String(slot.endTime)),
-        isBooked: slot.isBooked,
-      });
+    range: TimeRange,
+  ): Promise<Slot> {
+    const repo = manager.getRepository(Slot);
+    const where = { doctorId, date, ...range };
+    let slot = await repo.findOne({ where });
+    if (!slot) {
+      await repo
+        .createQueryBuilder()
+        .insert()
+        .into(Slot)
+        .values({ ...where, isBooked: false })
+        .orIgnore()
+        .execute();
+      slot = await repo.findOneOrFail({ where });
     }
-
-    return views;
+    return slot;
   }
 
   private async requireDoctorByUserId(userId: string): Promise<Doctor> {
     const doctor = await this.doctorRepo.findOne({ where: { userId } });
-    if (!doctor) {
+    if (!doctor)
       throw new NotFoundException(
         'Doctor profile not found. Create a doctor profile before managing schedule config.',
       );
-    }
-    return doctor;
-  }
-
-  private async requireDoctorById(doctorId: string): Promise<Doctor> {
-    const doctor = await this.doctorRepo.findOne({ where: { id: doctorId } });
-    if (!doctor) {
-      throw new NotFoundException(`Doctor not found for id ${doctorId}`);
-    }
     return doctor;
   }
 
   private async requirePatientByUserId(userId: string): Promise<Patient> {
     const patient = await this.patientRepo.findOne({ where: { userId } });
-    if (!patient) {
+    if (!patient)
       throw new NotFoundException(
         'Patient profile not found. Create a patient profile before booking.',
       );
-    }
     return patient;
-  }
-
-  private async loadEffectiveWindows(
-    doctor: Doctor,
-    date: string,
-  ): Promise<AvailabilityWindow[]> {
-    this.validation.assertValidCalendarDate(date);
-    const rows = await this.availabilityService.getEffectiveForDate(
-      doctor.userId,
-      date,
-    );
-
-    return (rows as Array<CustomAvailability | RecurringAvailability>).map(
-      (row) => ({
-        startTime: this.validation.fromDbTime(String(row.startTime)),
-        endTime: this.validation.fromDbTime(String(row.endTime)),
-        isUnavailable:
-          'isUnavailable' in row ? Boolean(row.isUnavailable) : false,
-      }),
-    );
-  }
-
-  private generateStreamSlots(
-    windows: AvailabilityWindow[],
-    slotDuration: number,
-    bufferTime: number,
-  ): Array<{ startTime: string; endTime: string }> {
-    const slots: Array<{ startTime: string; endTime: string }> = [];
-
-    for (const window of windows) {
-      if (window.isUnavailable) {
-        continue;
-      }
-      this.validation.assertValidTimeRange(window.startTime, window.endTime);
-
-      let cursor = this.validation.toMinutes(window.startTime);
-      const windowEnd = this.validation.toMinutes(window.endTime);
-
-      while (cursor + slotDuration <= windowEnd) {
-        const startTime = this.validation.minutesToTime(cursor);
-        const endTime = this.validation.minutesToTime(cursor + slotDuration);
-        slots.push({ startTime, endTime });
-        cursor += slotDuration + bufferTime;
-      }
-    }
-
-    return slots;
-  }
-
-  private resolveWaveWindow(
-    windows: AvailabilityWindow[],
-  ): { startTime: string; endTime: string } | null {
-    const usable = windows.filter((w) => !w.isUnavailable);
-    if (!usable.length) {
-      return null;
-    }
-
-    let start = this.validation.toMinutes(usable[0].startTime);
-    let end = this.validation.toMinutes(usable[0].endTime);
-    for (const w of usable) {
-      start = Math.min(start, this.validation.toMinutes(w.startTime));
-      end = Math.max(end, this.validation.toMinutes(w.endTime));
-    }
-
-    return {
-      startTime: this.validation.minutesToTime(start),
-      endTime: this.validation.minutesToTime(end),
-    };
   }
 
   async upsertScheduleConfig(
@@ -225,33 +110,32 @@ export class SchedulingService {
   ): Promise<DoctorScheduleConfig> {
     this.validation.assertValidSchedulingType(dto.schedulingType);
     const doctor = await this.requireDoctorByUserId(userId);
-
     if (dto.schedulingType === SchedulingType.STREAM) {
       this.validation.assertStreamConfig(dto.slotDuration, dto.bufferTime);
     } else {
       this.validation.assertWaveConfig(dto.maxCapacity);
     }
-
-    let config = await this.configRepo.findOne({
-      where: { doctorId: doctor.id },
+    return this.dataSource.transaction(async (manager) => {
+      await lockDoctor(manager, doctor.id);
+      const repo = manager.getRepository(DoctorScheduleConfig);
+      let config = await repo.findOne({
+        where: { doctorId: doctor.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!config) config = repo.create({ doctorId: doctor.id });
+      config.schedulingType = dto.schedulingType;
+      if (dto.schedulingType === SchedulingType.STREAM) {
+        config.slotDuration = dto.slotDuration!;
+        config.bufferTime = dto.bufferTime ?? 0;
+        config.maxCapacity = null;
+      } else {
+        config.maxCapacity = dto.maxCapacity!;
+        config.slotDuration = null;
+        config.bufferTime = null;
+      }
+      // Existing appointments are preserved; new bookings use this configuration.
+      return repo.save(config);
     });
-
-    if (!config) {
-      config = this.configRepo.create({ doctorId: doctor.id });
-    }
-
-    config.schedulingType = dto.schedulingType;
-    if (dto.schedulingType === SchedulingType.STREAM) {
-      config.slotDuration = dto.slotDuration!;
-      config.bufferTime = dto.bufferTime ?? 0;
-      config.maxCapacity = null;
-    } else {
-      config.maxCapacity = dto.maxCapacity!;
-      config.slotDuration = null;
-      config.bufferTime = null;
-    }
-
-    return this.configRepo.save(config);
   }
 
   async getScheduleConfig(userId: string): Promise<DoctorScheduleConfig> {
@@ -259,11 +143,10 @@ export class SchedulingService {
     const config = await this.configRepo.findOne({
       where: { doctorId: doctor.id },
     });
-    if (!config) {
+    if (!config)
       throw new NotFoundException(
         'No schedule configuration found for this doctor. Set one via POST /doctor/schedule-config.',
       );
-    }
     return config;
   }
 
@@ -271,58 +154,55 @@ export class SchedulingService {
     doctorId: string,
     date: string,
   ): Promise<StreamSlotView[] | WaveSlotView | []> {
-    const doctor = await this.requireDoctorById(doctorId);
-    const config = await this.configRepo.findOne({
-      where: { doctorId: doctor.id },
-    });
-    if (!config) {
-      throw new NotFoundException(
-        `Doctor ${doctorId} has no schedule configuration`,
-      );
-    }
-
-    const windows = await this.loadEffectiveWindows(doctor, date);
-    if (!windows.length || windows.every((w) => w.isUnavailable)) {
-      return [];
-    }
-
-    if (config.schedulingType === SchedulingType.STREAM) {
-      const slotDuration = config.slotDuration ?? 0;
-      const bufferTime = config.bufferTime ?? 0;
-      this.validation.assertStreamConfig(slotDuration, bufferTime);
-
-      const generated = this.generateStreamSlots(
-        windows,
-        slotDuration,
-        bufferTime,
-      );
-
-      return this.materializeStreamSlots(doctor.id, date, generated);
-    }
-
-    const maxCapacity = config.maxCapacity ?? 0;
-    this.validation.assertWaveConfig(maxCapacity);
-    const wave = this.resolveWaveWindow(windows);
-    if (!wave) {
-      return [];
-    }
-
-    const bookedCount = await this.appointmentRepo.count({
-      where: {
-        doctorId: doctor.id,
+    this.validation.assertValidCalendarDate(date);
+    // Slot listing also writes persisted STREAM identities, so use the same lock.
+    return this.dataSource.transaction(async (manager) => {
+      const doctor = await lockDoctor(manager, doctorId);
+      const config = await lockConfig(manager, doctor.id);
+      const windows = await loadWindows(
+        this.availabilityService,
+        manager,
+        doctor,
         date,
-        status: AppointmentStatus.BOOKED,
-        appointmentType: SchedulingType.WAVE,
-      },
+      );
+      if (!windows.length || windows.every((w) => w.isUnavailable)) return [];
+      const booked = await activeBookings(manager, doctor.id, date);
+      if (config.schedulingType === SchedulingType.STREAM) {
+        const views: StreamSlotView[] = [];
+        for (const range of streamGrid(windows, config)) {
+          const slot = await this.materializeStreamSlot(
+            manager,
+            doctor.id,
+            date,
+            range,
+          );
+          views.push({
+            id: slot.id,
+            ...range,
+            isBooked: slot.isBooked || booked.some((a) => overlaps(range, a)),
+          });
+        }
+        return views;
+      }
+      const maxCapacity = config.maxCapacity ?? 0;
+      this.validation.assertWaveConfig(maxCapacity);
+      const wave = resolveWaveWindow(windows);
+      if (!wave) return [];
+      const bookedCount = booked.filter(
+        (a) => a.appointmentType === SchedulingType.WAVE,
+      ).length;
+      return {
+        ...wave,
+        maxCapacity,
+        bookedCount,
+        availableCapacity: booked.some(
+          (a) =>
+            a.appointmentType === SchedulingType.STREAM && overlaps(wave, a),
+        )
+          ? 0
+          : Math.max(0, maxCapacity - bookedCount),
+      };
     });
-
-    return {
-      startTime: wave.startTime,
-      endTime: wave.endTime,
-      maxCapacity,
-      bookedCount,
-      availableCapacity: Math.max(0, maxCapacity - bookedCount),
-    };
   }
 
   async bookAppointment(
@@ -330,242 +210,143 @@ export class SchedulingService {
     dto: BookAppointmentDto,
   ): Promise<Appointment> {
     const patient = await this.requirePatientByUserId(userId);
-    const doctor = await this.requireDoctorById(dto.doctorId);
     this.validation.assertValidCalendarDate(dto.date);
-
-    const config = await this.configRepo.findOne({
-      where: { doctorId: doctor.id },
-    });
-    if (!config) {
-      throw new NotFoundException(
-        `Doctor ${dto.doctorId} has no schedule configuration`,
+    return this.dataSource.transaction(async (manager) => {
+      const doctor = await lockDoctor(manager, dto.doctorId);
+      const config = await lockConfig(manager, doctor.id);
+      if (dto.schedulingType && dto.schedulingType !== config.schedulingType) {
+        throw new ConflictException(
+          'Schedule mode changed; refresh availability',
+        );
+      }
+      const windows = await loadWindows(
+        this.availabilityService,
+        manager,
+        doctor,
+        dto.date,
       );
-    }
-
-    if (config.schedulingType === SchedulingType.STREAM) {
-      return this.bookStream(patient, doctor, config, dto);
-    }
-    return this.bookWave(patient, doctor, config, dto);
+      if (config.schedulingType === SchedulingType.STREAM) {
+        return this.bookStream(manager, patient, doctor, config, windows, dto);
+      }
+      return this.bookWave(manager, patient, doctor, config, windows, dto);
+    });
   }
 
   private async bookStream(
+    manager: EntityManager,
     patient: Patient,
     doctor: Doctor,
     config: DoctorScheduleConfig,
+    windows: Window[],
     dto: BookAppointmentDto,
   ): Promise<Appointment> {
-    if (!dto.startTime || !dto.endTime) {
+    if (!dto.startTime || !dto.endTime)
       throw new BadRequestException(
         'startTime and endTime are required when booking a STREAM slot',
       );
+    const range = {
+      startTime: this.validation.normalizeTime(dto.startTime),
+      endTime: this.validation.normalizeTime(dto.endTime),
+    };
+    this.validation.assertValidTimeRange(range.startTime, range.endTime);
+    this.validation.assertNotPastSlot(dto.date, range.startTime);
+    assertCurrentStreamSlot(windows, config, range);
+    if (
+      (await activeBookings(manager, doctor.id, dto.date)).some((a) =>
+        overlaps(range, a),
+      )
+    ) {
+      throw new ConflictException('Slot overlaps an active appointment');
     }
-
-    const startTime = this.validation.normalizeTime(dto.startTime);
-    const endTime = this.validation.normalizeTime(dto.endTime);
-    this.validation.assertValidTimeRange(startTime, endTime);
-    this.validation.assertNotPastSlot(dto.date, startTime);
-
-    const slotDuration = config.slotDuration ?? 0;
-    const bufferTime = config.bufferTime ?? 0;
-    this.validation.assertStreamConfig(slotDuration, bufferTime);
-
-    const windows = await this.loadEffectiveWindows(doctor, dto.date);
-    if (!windows.length || windows.every((w) => w.isUnavailable)) {
-      throw new BadRequestException(
-        `No availability windows for doctor on ${dto.date}`,
-      );
-    }
-
-    const validSlots = this.generateStreamSlots(
-      windows,
-      slotDuration,
-      bufferTime,
+    const persisted = await this.materializeStreamSlot(
+      manager,
+      doctor.id,
+      dto.date,
+      range,
     );
-    const matches = validSlots.some(
-      (s) => s.startTime === startTime && s.endTime === endTime,
-    );
-    if (!matches) {
-      throw new BadRequestException(
-        `Slot ${startTime}–${endTime} is not a valid STREAM slot for ${dto.date}`,
-      );
-    }
-
-    const duplicate = await this.appointmentRepo.findOne({
-      where: {
-        patientId: patient.id,
-        doctorId: doctor.id,
-        date: dto.date,
-        startTime,
-        endTime,
-        status: AppointmentStatus.BOOKED,
-      },
+    const slot = await manager.findOne(Slot, {
+      where: { id: persisted.id },
+      lock: { mode: 'pessimistic_write' },
     });
-    if (duplicate) {
-      throw new ConflictException(
-        `Duplicate booking: you already have a BOOKED appointment with this doctor on ${dto.date} at ${startTime}–${endTime}`,
-      );
-    }
-
-    const existing = await this.appointmentRepo.findOne({
-      where: {
-        doctorId: doctor.id,
-        date: dto.date,
-        startTime,
-        endTime,
-        status: AppointmentStatus.BOOKED,
-      },
-    });
-    if (existing) {
-      throw new ConflictException(
-        `Slot ${startTime}–${endTime} on ${dto.date} is already booked`,
-      );
-    }
-
-    // Reject if this booking would overlap another BOOKED STREAM appointment
-    const dayBookings = await this.appointmentRepo.find({
-      where: {
-        doctorId: doctor.id,
-        date: dto.date,
-        status: AppointmentStatus.BOOKED,
-        appointmentType: SchedulingType.STREAM,
-      },
-    });
-    for (const b of dayBookings) {
-      const bStart = this.validation.fromDbTime(String(b.startTime));
-      const bEnd = this.validation.fromDbTime(String(b.endTime));
-      if (this.validation.timesOverlap(startTime, endTime, bStart, bEnd)) {
-        throw new BadRequestException(
-          `Overlapping slots: ${startTime}–${endTime} overlaps existing booking ${bStart}–${bEnd}`,
-        );
-      }
-    }
-
-    // Keep Day 5 book path in sync with persisted Slot rows (Day 6).
-    const [persisted] = await this.materializeStreamSlots(doctor.id, dto.date, [
-      { startTime, endTime },
-    ]);
-    if (persisted.isBooked) {
-      throw new ConflictException(
-        `Slot ${startTime}–${endTime} on ${dto.date} is already booked`,
-      );
-    }
-
-    return this.dataSource.transaction(async (manager) => {
-      const slot = await manager
-        .createQueryBuilder(Slot, 's')
-        .setLock('pessimistic_write')
-        .where('s.id = :id', { id: persisted.id })
-        .getOne();
-      if (!slot || slot.isBooked) {
-        throw new ConflictException(
-          `Slot ${startTime}–${endTime} on ${dto.date} is already booked`,
-        );
-      }
-      slot.isBooked = true;
-      await manager.save(slot);
-
-      const appointment = manager.create(Appointment, {
+    if (!slot || slot.isBooked)
+      throw new ConflictException('Slot is already booked');
+    slot.isBooked = true;
+    await manager.save(slot);
+    return manager.save(
+      manager.create(Appointment, {
         doctorId: doctor.id,
         patientId: patient.id,
         slotId: slot.id,
         appointmentType: SchedulingType.STREAM,
         date: dto.date,
-        startTime,
-        endTime,
+        ...range,
         tokenNumber: null,
         status: AppointmentStatus.BOOKED,
-      });
-      return manager.save(appointment);
-    });
+      }),
+    );
   }
 
-  /**
-   * WAVE booking with pessimistic locking so concurrent requests cannot
-   * assign the same token or exceed maxCapacity.
-   */
   private async bookWave(
+    manager: EntityManager,
     patient: Patient,
     doctor: Doctor,
     config: DoctorScheduleConfig,
+    windows: Window[],
     dto: BookAppointmentDto,
   ): Promise<Appointment> {
-    const maxCapacity = config.maxCapacity ?? 0;
-    this.validation.assertWaveConfig(maxCapacity);
-
-    const windows = await this.loadEffectiveWindows(doctor, dto.date);
-    const wave = this.resolveWaveWindow(windows);
-    if (!wave) {
+    const capacity = config.maxCapacity ?? 0;
+    this.validation.assertWaveConfig(capacity);
+    const wave = resolveWaveWindow(windows);
+    if (!wave)
       throw new BadRequestException(
         `No availability window for WAVE booking on ${dto.date}`,
       );
+    // Older clients may send times without a mode. Do not silently turn a
+    // cached STREAM interval into a different WAVE booking.
+    if (
+      (dto.startTime !== undefined || dto.endTime !== undefined) &&
+      (dto.startTime !== wave.startTime || dto.endTime !== wave.endTime)
+    ) {
+      throw new ConflictException(
+        'Wave time window changed; refresh availability',
+      );
     }
-
     this.validation.assertNotPastSlot(dto.date, wave.startTime);
-
-    return this.dataSource.transaction(async (manager) => {
-      // Serialize concurrent WAVE bookings for this doctor via config-row lock.
-      const lockedConfig = await manager
-        .createQueryBuilder(DoctorScheduleConfig, 'c')
-        .setLock('pessimistic_write')
-        .where('c.doctorId = :doctorId', { doctorId: doctor.id })
-        .getOne();
-      if (!lockedConfig) {
-        throw new NotFoundException(
-          `Doctor ${doctor.id} has no schedule configuration`,
-        );
-      }
-
-      // Read capacity from the locked row, not the pre-transaction snapshot.
-      // A configuration update may have committed while we waited for the lock.
-      if (lockedConfig.schedulingType !== SchedulingType.WAVE) {
-        throw new ConflictException(
-          'Schedule mode changed; refresh availability',
-        );
-      }
-      const lockedCapacity = lockedConfig.maxCapacity ?? 0;
-      this.validation.assertWaveConfig(lockedCapacity);
-
-      const dayAppointments = await manager
-        .createQueryBuilder(Appointment, 'a')
-        .setLock('pessimistic_write')
-        .where('a.doctorId = :doctorId', { doctorId: doctor.id })
-        .andWhere('a.date = :date', { date: dto.date })
-        .andWhere('a.appointmentType = :type', { type: SchedulingType.WAVE })
-        .orderBy('a.tokenNumber', 'ASC')
-        .getMany();
-
-      const booked = dayAppointments.filter(
-        (a) => a.status === AppointmentStatus.BOOKED,
-      );
-      if (booked.length >= lockedCapacity) {
-        throw new ConflictException('Wave window is fully booked');
-      }
-
-      const duplicate = booked.find((a) => a.patientId === patient.id);
-      if (duplicate) {
-        throw new ConflictException(
-          `Duplicate booking: you already have a BOOKED WAVE appointment with this doctor on ${dto.date}`,
-        );
-      }
-
-      const maxToken = dayAppointments.reduce(
-        (max, a) => Math.max(max, a.tokenNumber ?? 0),
-        0,
-      );
-      const nextToken = maxToken + 1;
-
-      const appointment = manager.create(Appointment, {
+    if (
+      (await activeBookings(manager, doctor.id, dto.date)).some(
+        (a) => a.appointmentType === SchedulingType.STREAM && overlaps(wave, a),
+      )
+    ) {
+      throw new ConflictException('Wave overlaps an active STREAM appointment');
+    }
+    const dayAppointments = await manager
+      .createQueryBuilder(Appointment, 'a')
+      .setLock('pessimistic_write')
+      .where('a.doctorId = :doctorId', { doctorId: doctor.id })
+      .andWhere('a.date = :date', { date: dto.date })
+      .andWhere('a.appointmentType = :type', { type: SchedulingType.WAVE })
+      .orderBy('a.tokenNumber', 'ASC')
+      .getMany();
+    const booked = dayAppointments.filter(
+      (a) => a.status === AppointmentStatus.BOOKED,
+    );
+    if (booked.length >= capacity)
+      throw new ConflictException('Wave window is fully booked');
+    if (booked.some((a) => a.patientId === patient.id))
+      throw new ConflictException('Duplicate WAVE booking');
+    const nextToken =
+      dayAppointments.reduce((max, a) => Math.max(max, a.tokenNumber ?? 0), 0) +
+      1;
+    return manager.save(
+      manager.create(Appointment, {
         doctorId: doctor.id,
         patientId: patient.id,
         appointmentType: SchedulingType.WAVE,
         date: dto.date,
-        startTime: wave.startTime,
-        endTime: wave.endTime,
+        ...wave,
         tokenNumber: nextToken,
         status: AppointmentStatus.BOOKED,
-      });
-
-      return manager.save(appointment);
-    });
+      }),
+    );
   }
 }

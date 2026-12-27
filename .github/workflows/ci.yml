@@ -8,7 +8,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16
@@ -41,4 +41,16 @@ jobs:
       - run: npm run test:e2e -- --runInBand
       - run: npm run test:postgres
       - run: docker compose config --quiet
-      - run: docker build --tag schedula-ci:local .
+      - name: Run disposable Compose stack and HTTP smoke
+        shell: bash
+        env:
+          DB_PORT: '55433'
+          DB_NAME: schedula_smoke_test
+          PORT: '18080'
+          CORS_ORIGINS: http://localhost:3001
+          SCHEDULA_SMOKE_CONFIRM: disposable
+        run: |
+          set -euo pipefail
+          trap 'docker compose -p schedula-ci-smoke logs --no-color || true; docker compose -p schedula-ci-smoke down -v --remove-orphans' EXIT
+          docker compose -p schedula-ci-smoke up -d --build
+          node scripts/smoke-test.mjs http://127.0.0.1:18080

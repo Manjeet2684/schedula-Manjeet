@@ -13,7 +13,10 @@ import {
   SchedulingType,
 } from '../src/scheduling/entities/doctor-schedule-config.entity';
 import { Slot } from '../src/slots/slot.entity';
+import { Doctor } from '../src/doctor/doctor.entity';
+import { CustomAvailability } from '../src/availability/entities/custom-availability.entity';
 import { User } from '../src/users/user.entity';
+import { configureTestDatabase } from './test-database';
 
 type Session = { token: string; profileId: string };
 
@@ -117,27 +120,74 @@ describe('Booking invariants (real PostgreSQL + HTTP)', () => {
     });
   }
 
+  async function waitForBlocked(
+    table: string,
+    blockerPid: number,
+  ): Promise<number> {
+    const until = Date.now() + 10000;
+    while (Date.now() < until) {
+      const rows: { pid: number }[] = await db.query(
+        `SELECT pid FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+         AND query LIKE $1 AND query LIKE '%FOR UPDATE%'
+         AND $2::int = ANY(pg_blocking_pids(pid))`,
+        ['%' + table + '%', blockerPid],
+      );
+      if (rows.length) return rows[0].pid;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(
+      `No lock waiter found on ${table} blocked by ${blockerPid}`,
+    );
+  }
+
+  async function slots(doctor: Session, date: string): Promise<Slot[]> {
+    return (
+      await api()
+        .get('/patient/appointments/slots')
+        .query({ doctorId: doctor.profileId, date })
+        .expect(200)
+    ).body as Slot[];
+  }
+
+  function bookSlot(
+    patient: Session,
+    doctor: Session,
+    date: string,
+    slot: Slot,
+  ) {
+    return api()
+      .post('/appointment')
+      .set('Authorization', bearer(patient))
+      .send({
+        doctorId: doctor.profileId,
+        date,
+        slotId: slot.id,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+      });
+  }
+
+  function rescheduleSlot(
+    patient: Session,
+    id: string,
+    date: string,
+    slot: Slot,
+  ) {
+    return api()
+      .patch('/appointment/' + id + '/reschedule')
+      .set('Authorization', bearer(patient))
+      .send({
+        schedulingType: 'STREAM',
+        date,
+        slotId: slot.id,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+      });
+  }
+
   beforeAll(async () => {
-    // Never fall back to app credentials or a production database.
-    const rawUrl = process.env.SCHEDULA_TEST_DATABASE_URL;
-    if (!rawUrl) {
-      throw new Error(
-        'Set SCHEDULA_TEST_DATABASE_URL to a dedicated local *_test database',
-      );
-    }
-    const url = new URL(rawUrl);
-    if (
-      !['postgres:', 'postgresql:'].includes(url.protocol) ||
-      !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
-      !url.pathname.endsWith('_test')
-    ) {
-      throw new Error(
-        'PostgreSQL integration tests require a local *_test database',
-      );
-    }
-    process.env.DATABASE_URL = rawUrl;
-    process.env.DB_SSL = 'false';
-    process.env.JWT_SECRET = randomUUID() + randomUUID();
+    configureTestDatabase();
 
     const module = await Test.createTestingModule({
       imports: [AppModule],
@@ -293,27 +343,10 @@ describe('Booking invariants (real PostgreSQL + HTTP)', () => {
         .getOneOrFail();
 
       pending = bookWave(patients[1], doctor, date);
-      // Do not rely on arbitrary sleeps to arrange the race: observe the
-      // second transaction waiting on the configuration row in PostgreSQL.
-      const deadline = Date.now() + 10000;
-      let waiting = false;
-      while (Date.now() < deadline) {
-        const rows: { waiting: boolean }[] = await db.query(
-          `SELECT EXISTS (
-             SELECT 1 FROM pg_stat_activity
-             WHERE datname = current_database()
-               AND wait_event_type = 'Lock'
-               AND query LIKE '%doctor_schedule_configs%'
-               AND query LIKE '%FOR UPDATE%'
-           ) AS waiting`,
-        );
-        if (rows[0].waiting) {
-          waiting = true;
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(waiting).toBe(true);
+      const [{ pid }] = await runner.query(
+        'SELECT pg_backend_pid()::int AS pid',
+      );
+      await waitForBlocked('doctor_schedule_configs', pid);
       await runner.manager.update(
         DoctorScheduleConfig,
         { doctorId: doctor.profileId },
@@ -346,5 +379,239 @@ describe('Booking invariants (real PostgreSQL + HTTP)', () => {
       .expect(409);
     expect(await active(doctor, firstDate)).toHaveLength(1);
     expect(await active(doctor, targetDate)).toHaveLength(1);
+  }, 30000);
+
+  it('rejects cached slot IDs after availability closes for booking and reschedule, preserving the original reservation', async () => {
+    const doctor = await session('DOCTOR');
+    const date = futureDate(20),
+      target = futureDate(21);
+    await configure(doctor, SchedulingType.STREAM, [date, target]);
+    const [original] = await slots(doctor, date);
+    const [cached] = await slots(doctor, target);
+    const existing = await bookSlot(patients[0], doctor, date, original).expect(
+      201,
+    );
+    await api()
+      .post('/doctor/availability/override')
+      .set('Authorization', bearer(doctor))
+      .send({
+        date: target,
+        startTime: '10:00',
+        endTime: '11:00',
+        isUnavailable: true,
+      })
+      .expect(201);
+    expect(await slots(doctor, target)).toHaveLength(0);
+    await bookSlot(patients[1], doctor, target, cached).expect(400);
+    await rescheduleSlot(patients[0], existing.body.id, target, cached).expect(
+      400,
+    );
+    expect(await active(doctor, target)).toHaveLength(0);
+    expect((await active(doctor, date))[0].slotId).toBe(original.id);
+    expect(
+      (await db.getRepository(Slot).findOneByOrFail({ id: cached.id }))
+        .isBooked,
+    ).toBe(false);
+  }, 30000);
+
+  it('revalidates availability after waiting on the shared doctor lock', async () => {
+    const doctor = await session('DOCTOR');
+    const date = futureDate(22);
+    await configure(doctor, SchedulingType.STREAM, [date]);
+    const [cached] = await slots(doctor, date);
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    let pending: Promise<request.Response> | undefined;
+    try {
+      const [{ pid }] = await runner.query(
+        'SELECT pg_backend_pid()::int AS pid',
+      );
+      await runner.manager.findOneOrFail(Doctor, {
+        where: { id: doctor.profileId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      pending = bookSlot(patients[0], doctor, date, cached).then((r) => r);
+      await waitForBlocked('doctors', pid);
+      await runner.manager.update(
+        CustomAvailability,
+        { doctorId: doctor.profileId, date },
+        { isUnavailable: true },
+      );
+      await runner.commitTransaction();
+      expect((await pending).status).toBe(400);
+      expect(await active(doctor, date)).toHaveLength(0);
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
+      if (pending) await pending;
+    }
+  }, 30000);
+
+  it('preserves booked intervals when duration or scheduling mode changes and prevents overlaps on both APIs', async () => {
+    const doctor = await session('DOCTOR');
+    const date = futureDate(23);
+    await configure(doctor, SchedulingType.STREAM, [date]);
+    const old = await slots(doctor, date);
+    const booked = await bookSlot(patients[0], doctor, date, old[0]).expect(
+      201,
+    );
+    await api()
+      .post('/doctor/schedule-config')
+      .set('Authorization', bearer(doctor))
+      .send({ schedulingType: 'STREAM', slotDuration: 15, bufferTime: 0 })
+      .expect(201);
+    await bookSlot(patients[1], doctor, date, old[1]).expect(400);
+    const changed = await slots(doctor, date);
+    expect(changed.map((s) => s.isBooked)).toEqual([true, true, false, false]);
+    await bookSlot(patients[1], doctor, date, changed[1]).expect(409);
+    await api()
+      .post('/patient/appointments/book')
+      .set('Authorization', bearer(patients[1]))
+      .send({
+        doctorId: doctor.profileId,
+        date,
+        startTime: changed[1].startTime,
+        endTime: changed[1].endTime,
+      })
+      .expect(409);
+    await api()
+      .post('/doctor/schedule-config')
+      .set('Authorization', bearer(doctor))
+      .send({ schedulingType: 'WAVE', maxCapacity: 3 })
+      .expect(201);
+    const wave = await api()
+      .get('/patient/appointments/slots')
+      .query({ doctorId: doctor.profileId, date })
+      .expect(200);
+    expect(wave.body.availableCapacity).toBe(0);
+    expect((await bookWave(patients[1], doctor, date)).status).toBe(409);
+    await bookSlot(patients[1], doctor, date, changed[2]).expect(409);
+    expect((await active(doctor, date))[0].id).toBe(booked.body.id);
+    await api()
+      .patch('/appointment/' + booked.body.id + '/cancel')
+      .set('Authorization', bearer(patients[0]))
+      .expect(200);
+    expect((await bookWave(patients[1], doctor, date)).status).toBe(201);
+    await api()
+      .post('/doctor/schedule-config')
+      .set('Authorization', bearer(doctor))
+      .send({ schedulingType: 'STREAM', slotDuration: 15, bufferTime: 0 })
+      .expect(201);
+    const afterWave = await slots(doctor, date);
+    expect(afterWave.every((s) => s.isBooked)).toBe(true);
+    await bookSlot(patients[2], doctor, date, afterWave[0]).expect(409);
+    expect(await active(doctor, date)).toHaveLength(1);
+  }, 30000);
+
+  it('serializes the formerly deadlocking WAVE booking and reschedule interleaving', async () => {
+    const doctor = await session('DOCTOR');
+    const date = futureDate(24),
+      target = futureDate(25);
+    await configure(doctor, SchedulingType.WAVE, [date, target], 4);
+    const first = await bookWave(patients[0], doctor, date);
+    const second = await bookWave(patients[1], doctor, date);
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    let booking: Promise<request.Response> | undefined;
+    let reschedule: Promise<request.Response> | undefined;
+    try {
+      const [{ pid }] = await runner.query(
+        'SELECT pg_backend_pid()::int AS pid',
+      );
+      await runner.manager.findOneOrFail(Appointment, {
+        where: { id: first.body.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      booking = bookWave(patients[2], doctor, date);
+      const bookingPid = await waitForBlocked('appointments', pid);
+      reschedule = api()
+        .patch('/appointment/' + second.body.id + '/reschedule')
+        .set('Authorization', bearer(patients[1]))
+        .send({ schedulingType: 'WAVE', date: target })
+        .then((r) => r);
+      await waitForBlocked('doctors', bookingPid);
+      await runner.commitTransaction();
+      const [b, r] = await Promise.all([booking, reschedule]);
+      expect(b.status).toBe(201);
+      expect(r.status).toBe(200);
+      expect(
+        (await active(doctor, date)).map((a) => a.tokenNumber).sort(),
+      ).toEqual([1, 3]);
+      expect((await active(doctor, target)).map((a) => a.tokenNumber)).toEqual([
+        1,
+      ]);
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
+      await Promise.all([booking, reschedule]);
+    }
+  }, 30000);
+
+  it('rejects cached slot IDs after a recurring window is removed', async () => {
+    const doctor = await session('DOCTOR');
+    const date = futureDate(26);
+    const weekday = [
+      'SUNDAY',
+      'MONDAY',
+      'TUESDAY',
+      'WEDNESDAY',
+      'THURSDAY',
+      'FRIDAY',
+      'SATURDAY',
+    ][new Date(date + 'T12:00:00').getDay()];
+    await configure(doctor, SchedulingType.STREAM, []);
+    const recurring = await api()
+      .post('/doctor/availability')
+      .set('Authorization', bearer(doctor))
+      .send({
+        slots: [{ dayOfWeek: weekday, startTime: '10:00', endTime: '11:00' }],
+      })
+      .expect(201);
+    const [cached] = await slots(doctor, date);
+    await api()
+      .delete('/doctor/availability/' + recurring.body[0].id)
+      .set('Authorization', bearer(doctor))
+      .expect(200);
+    expect(await slots(doctor, date)).toHaveLength(0);
+    await bookSlot(patients[0], doctor, date, cached).expect(400);
+  }, 30000);
+
+  it('rejects stale mode hints and cached legacy STREAM time ranges instead of silently booking WAVE', async () => {
+    const doctor = await session('DOCTOR');
+    const date = futureDate(27);
+    await configure(doctor, SchedulingType.STREAM, [date]);
+    const [cached] = await slots(doctor, date);
+    await api()
+      .post('/doctor/schedule-config')
+      .set('Authorization', bearer(doctor))
+      .send({ schedulingType: 'WAVE', maxCapacity: 2 })
+      .expect(201);
+    const path = '/patient/appointments/book';
+    const body = {
+      doctorId: doctor.profileId,
+      date,
+      startTime: cached.startTime,
+      endTime: cached.endTime,
+    };
+    await api()
+      .post(path)
+      .set('Authorization', bearer(patients[0]))
+      .send({ ...body, schedulingType: 'STREAM' })
+      .expect(409);
+    await api()
+      .post(path)
+      .set('Authorization', bearer(patients[0]))
+      .send(body)
+      .expect(409);
+    expect(await active(doctor, date)).toHaveLength(0);
+    await api()
+      .post(path)
+      .set('Authorization', bearer(patients[0]))
+      .send({ doctorId: doctor.profileId, date, schedulingType: 'WAVE' })
+      .expect(201);
   }, 30000);
 });

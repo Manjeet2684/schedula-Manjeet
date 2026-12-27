@@ -5,7 +5,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, Not, Repository } from 'typeorm';
+import { lockDoctor } from '../scheduling/schedule-state';
 import { Doctor } from '../doctor/doctor.entity';
 import { AvailabilityValidationService } from './availability-validation.service';
 import {
@@ -39,10 +40,16 @@ export class AvailabilityService {
     @InjectRepository(Doctor)
     private readonly doctorRepo: Repository<Doctor>,
     private readonly validation: AvailabilityValidationService,
+    private readonly dataSource: DataSource,
   ) {}
 
-  private async requireDoctor(userId: string): Promise<Doctor> {
-    const doctor = await this.doctorRepo.findOne({ where: { userId } });
+  private async requireDoctor(
+    userId: string,
+    manager?: EntityManager,
+  ): Promise<Doctor> {
+    const doctor = await (
+      manager?.getRepository(Doctor) ?? this.doctorRepo
+    ).findOne({ where: { userId } });
     if (!doctor) {
       throw new NotFoundException(
         'Doctor profile not found. Create a doctor profile before managing availability.',
@@ -54,9 +61,13 @@ export class AvailabilityService {
   private async requireOwnedRecurring(
     userId: string,
     slotId: string,
+    manager: EntityManager,
   ): Promise<{ doctor: Doctor; slot: RecurringAvailability }> {
-    const doctor = await this.requireDoctor(userId);
-    const slot = await this.recurringRepo.findOne({ where: { id: slotId } });
+    const doctor = await this.requireDoctor(userId, manager);
+    await lockDoctor(manager, doctor.id);
+    const slot = await manager
+      .getRepository(RecurringAvailability)
+      .findOne({ where: { id: slotId } });
     if (!slot) {
       throw new NotFoundException(
         `Recurring availability slot ${slotId} not found`,
@@ -95,36 +106,40 @@ export class AvailabilityService {
     userId: string,
     dto: CreateRecurringAvailabilityDto,
   ): Promise<RecurringAvailability[]> {
-    const doctor = await this.requireDoctor(userId);
-    const created: RecurringAvailability[] = [];
-    const pendingByDay = new Map<DayOfWeek, RecurringAvailability[]>();
+    return this.dataSource.transaction(async (manager) => {
+      const doctor = await this.requireDoctor(userId, manager);
+      await lockDoctor(manager, doctor.id);
+      const recurringRepo = manager.getRepository(RecurringAvailability);
+      const created: RecurringAvailability[] = [];
+      const pendingByDay = new Map<DayOfWeek, RecurringAvailability[]>();
 
-    for (const item of dto.slots) {
-      const existing = await this.recurringRepo.find({
-        where: { doctorId: doctor.id, dayOfWeek: item.dayOfWeek },
-      });
-      const sameBatch = pendingByDay.get(item.dayOfWeek) ?? [];
-      const peers = [...existing, ...sameBatch];
+      for (const item of dto.slots) {
+        const existing = await recurringRepo.find({
+          where: { doctorId: doctor.id, dayOfWeek: item.dayOfWeek },
+        });
+        const sameBatch = pendingByDay.get(item.dayOfWeek) ?? [];
+        const peers = [...existing, ...sameBatch];
 
-      this.validation.validateWindowAgainstExisting(
-        item,
-        peers,
-        `${item.dayOfWeek}`,
-      );
+        this.validation.validateWindowAgainstExisting(
+          item,
+          peers,
+          `${item.dayOfWeek}`,
+        );
 
-      const entity = this.recurringRepo.create({
-        doctorId: doctor.id,
-        dayOfWeek: item.dayOfWeek,
-        startTime: this.validation.normalizeTime(item.startTime),
-        endTime: this.validation.normalizeTime(item.endTime),
-        slotDuration: item.slotDuration ?? null,
-      });
-      sameBatch.push(entity);
-      pendingByDay.set(item.dayOfWeek, sameBatch);
-      created.push(entity);
-    }
+        const entity = recurringRepo.create({
+          doctorId: doctor.id,
+          dayOfWeek: item.dayOfWeek,
+          startTime: this.validation.normalizeTime(item.startTime),
+          endTime: this.validation.normalizeTime(item.endTime),
+          slotDuration: item.slotDuration ?? null,
+        });
+        sameBatch.push(entity);
+        pendingByDay.set(item.dayOfWeek, sameBatch);
+        created.push(entity);
+      }
 
-    return this.recurringRepo.save(created);
+      return recurringRepo.save(created);
+    });
   }
 
   async listRecurring(userId: string): Promise<RecurringAvailability[]> {
@@ -140,45 +155,55 @@ export class AvailabilityService {
     slotId: string,
     dto: UpdateRecurringAvailabilityDto,
   ): Promise<RecurringAvailability> {
-    const { doctor, slot } = await this.requireOwnedRecurring(userId, slotId);
+    return this.dataSource.transaction(async (manager) => {
+      const { doctor, slot } = await this.requireOwnedRecurring(
+        userId,
+        slotId,
+        manager,
+      );
 
-    const nextDay = dto.dayOfWeek ?? slot.dayOfWeek;
-    const nextStart = this.validation.normalizeTime(
-      dto.startTime ?? slot.startTime,
-    );
-    const nextEnd = this.validation.normalizeTime(dto.endTime ?? slot.endTime);
+      const nextDay = dto.dayOfWeek ?? slot.dayOfWeek;
+      const nextStart = this.validation.normalizeTime(
+        dto.startTime ?? slot.startTime,
+      );
+      const nextEnd = this.validation.normalizeTime(
+        dto.endTime ?? slot.endTime,
+      );
 
-    const peers = await this.recurringRepo.find({
-      where: {
-        doctorId: doctor.id,
-        dayOfWeek: nextDay,
-        id: Not(slot.id),
-      },
+      const peers = await manager.getRepository(RecurringAvailability).find({
+        where: {
+          doctorId: doctor.id,
+          dayOfWeek: nextDay,
+          id: Not(slot.id),
+        },
+      });
+
+      this.validation.validateWindowAgainstExisting(
+        { startTime: nextStart, endTime: nextEnd },
+        peers,
+        `${nextDay}`,
+      );
+
+      slot.dayOfWeek = nextDay;
+      slot.startTime = nextStart;
+      slot.endTime = nextEnd;
+      if (dto.slotDuration !== undefined) {
+        slot.slotDuration = dto.slotDuration;
+      }
+
+      return manager.getRepository(RecurringAvailability).save(slot);
     });
-
-    this.validation.validateWindowAgainstExisting(
-      { startTime: nextStart, endTime: nextEnd },
-      peers,
-      `${nextDay}`,
-    );
-
-    slot.dayOfWeek = nextDay;
-    slot.startTime = nextStart;
-    slot.endTime = nextEnd;
-    if (dto.slotDuration !== undefined) {
-      slot.slotDuration = dto.slotDuration;
-    }
-
-    return this.recurringRepo.save(slot);
   }
 
   async deleteRecurring(
     userId: string,
     slotId: string,
   ): Promise<{ message: string }> {
-    await this.requireOwnedRecurring(userId, slotId);
-    await this.recurringRepo.delete(slotId);
-    return { message: `Recurring availability slot ${slotId} deleted` };
+    return this.dataSource.transaction(async (manager) => {
+      await this.requireOwnedRecurring(userId, slotId, manager);
+      await manager.getRepository(RecurringAvailability).delete(slotId);
+      return { message: `Recurring availability slot ${slotId} deleted` };
+    });
   }
 
   /**
@@ -189,37 +214,41 @@ export class AvailabilityService {
     userId: string,
     dto: CreateCustomAvailabilityDto,
   ): Promise<CustomAvailability> {
-    const doctor = await this.requireDoctor(userId);
-    this.validation.assertValidOverrideDate(dto.date);
+    return this.dataSource.transaction(async (manager) => {
+      const doctor = await this.requireDoctor(userId, manager);
+      await lockDoctor(manager, doctor.id);
+      const customRepo = manager.getRepository(CustomAvailability);
+      this.validation.assertValidOverrideDate(dto.date);
 
-    const isUnavailable = dto.isUnavailable === true;
-    const startTime = this.validation.normalizeTime(dto.startTime);
-    const endTime = this.validation.normalizeTime(dto.endTime);
+      const isUnavailable = dto.isUnavailable === true;
+      const startTime = this.validation.normalizeTime(dto.startTime);
+      const endTime = this.validation.normalizeTime(dto.endTime);
 
-    if (!isUnavailable) {
-      this.validation.validateWindowAgainstExisting(
-        { startTime, endTime },
-        [],
-        `date ${dto.date}`,
-      );
-    }
+      if (!isUnavailable) {
+        this.validation.validateWindowAgainstExisting(
+          { startTime, endTime },
+          [],
+          `date ${dto.date}`,
+        );
+      }
 
-    const existing = await this.customRepo.find({
-      where: { doctorId: doctor.id, date: dto.date },
+      const existing = await customRepo.find({
+        where: { doctorId: doctor.id, date: dto.date },
+      });
+      if (existing.length) {
+        await customRepo.remove(existing);
+      }
+
+      const row = customRepo.create({
+        doctorId: doctor.id,
+        date: dto.date,
+        startTime,
+        endTime,
+        isUnavailable,
+      });
+
+      return customRepo.save(row);
     });
-    if (existing.length) {
-      await this.customRepo.remove(existing);
-    }
-
-    const row = this.customRepo.create({
-      doctorId: doctor.id,
-      date: dto.date,
-      startTime,
-      endTime,
-      isUnavailable,
-    });
-
-    return this.customRepo.save(row);
   }
 
   /**
@@ -232,11 +261,14 @@ export class AvailabilityService {
   async getEffectiveForDate(
     userId: string,
     date: string,
+    manager?: EntityManager,
   ): Promise<CustomAvailability[] | RecurringAvailability[]> {
-    const doctor = await this.requireDoctor(userId);
+    const doctor = await this.requireDoctor(userId, manager);
     const parsed = this.parseCalendarDate(date);
 
-    const overrides = await this.customRepo.find({
+    const overrides = await (
+      manager?.getRepository(CustomAvailability) ?? this.customRepo
+    ).find({
       where: { doctorId: doctor.id, date },
       order: { startTime: 'ASC' },
     });
@@ -245,7 +277,9 @@ export class AvailabilityService {
     }
 
     const dayOfWeek = JS_DAY_TO_ENUM[parsed.getDay()];
-    return this.recurringRepo.find({
+    return (
+      manager?.getRepository(RecurringAvailability) ?? this.recurringRepo
+    ).find({
       where: { doctorId: doctor.id, dayOfWeek },
       order: { startTime: 'ASC' },
     });
